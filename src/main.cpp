@@ -40,8 +40,6 @@ void run_copy1() {
     shared_data()->counter += 10;
     shared_unlock();
     
-    // Копия 1 выходит сразу
-    
     now_string(buf, sizeof buf);
     shared_lock();
     log_line("copy 1 pid=%lld exit: %s", (long long)my_pid(), buf);
@@ -80,7 +78,6 @@ void timer_thread() {
     int64_t next_log = mono_ms() + 1000;
     int64_t next_copy = mono_ms() + 3000;
     
-    // Переменные для отслеживания запущенных копий
     static pl_process child[2];
     static int running[2] = {0, 0};
     
@@ -89,7 +86,8 @@ void timer_thread() {
         int64_t left = next_tick - now;
         
         if (left > 0) { 
-            sleep_ms(left); 
+            // Спим максимум 50 мс, чтобы мгновенно реагировать на stop
+            sleep_ms(left > 50 ? 50 : left); 
             continue; 
         }
         next_tick += 300; // От расписания, а не от now
@@ -127,20 +125,14 @@ void timer_thread() {
             next_copy += 3000;
             for (int i = 0; i < 2; i++) {
                 int code;
-                // Проверяем, не работает ли еще старая копия (pl_poll)
                 if (running[i] && pl_poll(&child[i], &code) == 0) {
                     shared_lock();
                     log_line("copy %d (pid %ld) is still running, not started", i + 1, (long)child[i].pid);
                     shared_unlock();
                     continue;
                 }
+                if (running[i]) running[i] = 0;
                 
-                // Если старая завершилась, сбрасываем флаг
-                if (running[i]) {
-                    running[i] = 0;
-                }
-                
-                // Запускаем новую
                 const char *args[] = { g_self_path.c_str(), i == 0 ? "--copy1" : "--copy2", nullptr };
                 if (pl_start(args, &child[i]) == 0) {
                     running[i] = 1;
@@ -152,12 +144,12 @@ void timer_thread() {
             }
         }
         
-        // Периодически собираем зомби-процессы (завершившиеся копии)
+        // Собираем завершившиеся копии
         for (int i = 0; i < 2; i++) {
             if (running[i]) {
                 int code;
                 if (pl_poll(&child[i], &code) != 0) {
-                    running[i] = 0; // Копия завершилась, можно запускать новую
+                    running[i] = 0;
                 }
             }
         }
@@ -170,9 +162,7 @@ void timer_thread() {
 BOOL WINAPI console_handler(DWORD signal) {
     if (signal == CTRL_C_EVENT) {
         stop = true;
-        // Закрываем стандартный ввод, чтобы fgets вернул NULL
         CloseHandle(GetStdHandle(STD_INPUT_HANDLE));
-        // Ждем немного, чтобы основной поток успел все сохранить
         Sleep(2000); 
         return TRUE;
     }
@@ -181,6 +171,8 @@ BOOL WINAPI console_handler(DWORD signal) {
 #else
 #include <signal.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <sys/prctl.h>
 static void on_sigint(int) {
     stop = true;
 }
@@ -206,12 +198,15 @@ int main(int argc, char **argv) {
     log_line("=== main process pid=%lld started at %s ===", (long long)my_pid(), buf);
     shared_unlock();
     
-    // 3. Настройка Ctrl+C
+    // 3. Настройка Ctrl+C и потоков
 #ifdef _WIN32
     SetConsoleCtrlHandler(console_handler, TRUE);
-    std::thread timer(timer_thread); // Поток таймера
+    std::thread timer(timer_thread);
 #else
-    // На Linux блокируем SIGINT на время создания потока, чтобы сигнал пришел в главный поток
+    // Linux: убивать дочерние процессы при завершении родителя
+    signal(SIGCHLD, SIG_IGN); 
+    prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0); // Чтобы копии не оставались зомби
+    
     sigset_t set, old;
     sigemptyset(&set);
     sigaddset(&set, SIGINT);
@@ -228,7 +223,6 @@ int main(int argc, char **argv) {
     printf("Commands: number (set counter), q (quit)\n");
     char line[128];
     while (!stop && fgets(line, sizeof line, stdin)) {
-        // Убираем перенос строки
         line[strcspn(line, "\r\n")] = '\0';
         if (strlen(line) == 0) continue;
         
@@ -238,7 +232,7 @@ int main(int argc, char **argv) {
         
         char *endptr;
         long long val = strtoll(line, &endptr, 10);
-        if (*endptr == '\0') { // Успешно распарсили число
+        if (*endptr == '\0') {
             shared_lock();
             shared_data()->counter = val;
             char tbuf[64]; now_string(tbuf, sizeof tbuf);
@@ -251,9 +245,16 @@ int main(int argc, char **argv) {
     
     // 5. Завершение работы
     stop = true;
-    timer.join(); // Ждем, пока поток таймера завершится
     
-    // Если мы были ведущим, освобождаем место
+    // Принудительно убиваем все дочерние процессы (копии) на Linux
+#ifndef _WIN32
+    kill(0, SIGTERM); // Отправляем сигнал завершения всем процессам в группе
+    usleep(100000);   // Ждем 100 мс, чтобы они умерли
+#endif
+
+    timer.join(); // Ждем поток таймера
+    
+    // Освобождаем место ведущего
     shared_lock();
     if (shared_data()->leader_pid == my_pid()) {
         shared_data()->leader_pid = 0;
@@ -262,7 +263,6 @@ int main(int argc, char **argv) {
     log_line("=== main process pid=%lld exit at %s ===", (long long)my_pid(), buf);
     shared_unlock();
     
-    // Закрываем ресурсы
     shared_close();
     fclose(g_log);
     
